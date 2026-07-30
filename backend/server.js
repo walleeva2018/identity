@@ -19,13 +19,33 @@ app.use((err, req, res, next) => {
   res.status(err.status || 500).json({ error: err.message || 'Internal server error' });
 });
 
-mongoose
-  .connect(process.env.MONGODB_URI || 'mongodb://localhost:27017/fingerid')
-  .then(() => {
-    console.log('MongoDB connected');
-    app.listen(PORT, () => console.log(`Server running on :${PORT}`));
-  })
-  .catch((err) => {
-    console.error('MongoDB connection failed:', err.message);
-    process.exit(1);
-  });
+// Cache the connection across serverless invocations
+let connected = false;
+async function connectDB() {
+  if (connected) return;
+  await mongoose.connect(process.env.MONGODB_URI || 'mongodb://localhost:27017/fingerid');
+  connected = true;
+}
+
+// Vercel: export app as default (no app.listen)
+// Local dev: detect by absence of VERCEL env var and start the server
+if (!process.env.VERCEL) {
+  connectDB()
+    .then(() => {
+      console.log('MongoDB connected');
+      app.listen(PORT, () => console.log(`Server running on :${PORT}`));
+    })
+    .catch((err) => {
+      console.error('MongoDB connection failed:', err.message);
+      process.exit(1);
+    });
+} else {
+  // On Vercel each request may hit a cold start — connect before handling
+  const originalHandler = app.handle.bind(app);
+  app.handle = async (req, res) => {
+    await connectDB();
+    originalHandler(req, res);
+  };
+}
+
+export default app;
