@@ -1,51 +1,72 @@
 import 'dotenv/config';
 import express from 'express';
-import mongoose from 'mongoose';
 import cors from 'cors';
-import authRoutes from './routes/auth.js';
-import adminRoutes from './routes/admin.js';
+import multer from 'multer';
+import { markPaper } from './utils/gemini.js';
+import { annotatePDF } from './utils/pdfAnnotator.js';
 
 const app = express();
 const PORT = 3001;
 
 app.use(cors());
-app.use(express.json({ limit: '15mb' }));
 
-app.use('/api/auth', authRoutes);
-app.use('/api/admin', adminRoutes);
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 20 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    if (file.mimetype === 'application/pdf') cb(null, true);
+    else cb(Object.assign(new Error('Only PDF files are accepted'), { status: 400 }), false);
+  },
+});
 
-app.use((err, req, res, next) => {
-  console.error(err.stack);
+app.post(
+  '/api/mark',
+  upload.fields([
+    { name: 'questionPaper', maxCount: 1 },
+    { name: 'answerScript', maxCount: 1 },
+  ]),
+  async (req, res, next) => {
+    try {
+      const qpFile = req.files?.questionPaper?.[0];
+      const asFile = req.files?.answerScript?.[0];
+
+      if (!qpFile || !asFile) {
+        return res.status(400).json({ error: 'Both question paper and answer script are required' });
+      }
+
+      // 1. Get marking report from Gemini
+      const mode = ['easy', 'medium', 'hard'].includes(req.body?.mode)
+        ? req.body.mode
+        : 'medium';
+
+      const report = await markPaper(
+        qpFile.buffer.toString('base64'),
+        asFile.buffer.toString('base64'),
+        mode,
+      );
+
+      // 2. Annotate the answer script PDF with marks and append report card page
+      const annotatedPdf = await annotatePDF(asFile.buffer, report);
+
+      // 3. Return summary JSON + annotated PDF as base64
+      res.json({
+        report,
+        mode,
+        pdf: annotatedPdf.toString('base64'),
+      });
+    } catch (err) {
+      next(err);
+    }
+  },
+);
+
+app.use((err, _req, res, _next) => {
+  console.error(err.message);
   res.status(err.status || 500).json({ error: err.message || 'Internal server error' });
 });
 
-// Cache the connection across serverless invocations
-let connected = false;
-async function connectDB() {
-  if (connected) return;
-  await mongoose.connect(process.env.MONGODB_URI || 'mongodb://localhost:27017/fingerid');
-  connected = true;
-}
-
-// Vercel: export app as default (no app.listen)
-// Local dev: detect by absence of VERCEL env var and start the server
 if (!process.env.VERCEL) {
-  connectDB()
-    .then(() => {
-      console.log('MongoDB connected');
-      app.listen(PORT, () => console.log(`Server running on :${PORT}`));
-    })
-    .catch((err) => {
-      console.error('MongoDB connection failed:', err.message);
-      process.exit(1);
-    });
-} else {
-  // On Vercel each request may hit a cold start — connect before handling
-  const originalHandler = app.handle.bind(app);
-  app.handle = async (req, res) => {
-    await connectDB();
-    originalHandler(req, res);
-  };
+  app.listen(PORT, () => console.log(`Server running on :${PORT}`));
 }
 
 export default app;
